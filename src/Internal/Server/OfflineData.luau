@@ -66,7 +66,8 @@ function OfflineData.SetOfflineData(
 	profileStore: any,
 	setPathForPlayer: (player: Player, path: string, value: any) -> boolean,
 	getPathKeys: (path: string) -> {string},
-	cleanData: (data: any, template: any) -> ()
+	cleanData: (data: any, template: any) -> (),
+	onApplied: ((data: any) -> ())?
 ): boolean
 	if not userId or userId == 0 then
 		warn("[PlayerState] Invalid userId for SetOfflineData")
@@ -122,20 +123,12 @@ function OfflineData.SetOfflineData(
 		if not string.find(path, ".", 1, true) then
 			profile.Data[path] = value
 		else
-			local pathKeys = getPathKeys(path)
-			local current = profile.Data
-
-			for i = 1, #pathKeys - 1 do
-				local key = pathKeys[i]
-
-				if not current[key] then
-					current[key] = {}
-				end
-
-				current = current[key]
+			local pathKeys = DataUtils.ResolvePathKeys(profile.Data, getPathKeys(path))
+			if not DataUtils.CanSetNestedValue(profile.Data, pathKeys) then
+				error("path goes through a value that is not a table")
 			end
 
-			current[pathKeys[#pathKeys]] = value
+			DataUtils.SetNestedValue(profile.Data, pathKeys :: any, value)
 		end
 	end)
 
@@ -146,6 +139,14 @@ function OfflineData.SetOfflineData(
 	end
 
 	DataUtils.RemoveRuntimeRoots(profile.Data, runtimeRoots)
+
+	if onApplied ~= nil then
+		local callbackOk, callbackErr = pcall(onApplied, profile.Data)
+		if not callbackOk then
+			warn(`[PlayerState] Offline data was saved for user {userId}, but updating its leaderboard failed: {callbackErr}`)
+		end
+	end
+
 	profile:EndSession()
 
 	print(`[PlayerState] Successfully set offline data for user {userId}: {path} = {value}`)

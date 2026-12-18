@@ -18,6 +18,8 @@ export type LeaderboardDebugCounts = {
 export type LeaderboardModule = {
 	InitializeLeaderboards: () -> (),
 	IsStatTracked: (statName: string) -> boolean,
+	GetTrackedStatsUnder: (path: string) -> {string}?,
+	QueueOfflineScore: (statName: string, userId: number, value: number) -> (),
 	UpdateAllLeaderboards: () -> (),
 	GetLeaderboardInternal: (statName: string, limit: number) -> {LeaderboardEntry},
 	UpdateReplicaLeaderboardScore: (replica: any, statName: string, score: number) -> (),
@@ -71,6 +73,7 @@ local function CreateLeaderboardModule(
 	local fullWriteUpdateThread: thread?
 	local initialSyncThread: thread?
 	local trackedStatSet: {[string]: boolean} = {}
+	local trackedUnder: {[string]: {string}} = {}
 
 	local WRITE_INTERVAL_SECONDS = 0.12
 	local MAX_WRITE_ATTEMPTS = 5
@@ -505,6 +508,7 @@ local function CreateLeaderboardModule(
 
 	local function InitializeLeaderboards()
 		table.clear(trackedStatSet)
+		table.clear(trackedUnder)
 
 		if not config.Leaderboard.Enabled then
 			return
@@ -515,6 +519,18 @@ local function CreateLeaderboardModule(
 			local storeName = config.Leaderboard.DataStoreName .. "_" .. statName:gsub("%.", "_")
 
 			leaderboardStores[statName] = dataStores:GetOrderedDataStore(storeName)
+
+			local segments = string.split(statName, ".")
+			local prefix = ""
+			for depth = 1, #segments - 1 do
+				prefix = if depth == 1 then segments[1] else prefix .. "." .. segments[depth]
+				local list = trackedUnder[prefix]
+				if list == nil then
+					list = {}
+					trackedUnder[prefix] = list
+				end
+				table.insert(list, statName)
+			end
 		end
 
 		EnsureWriteWorker()
@@ -526,6 +542,14 @@ local function CreateLeaderboardModule(
 		end
 
 		return trackedStatSet[statName] == true
+	end
+
+	local function GetTrackedStatsUnder(path: string): {string}?
+		if not config.Leaderboard or not config.Leaderboard.Enabled then
+			return nil
+		end
+
+		return trackedUnder[path]
 	end
 
 	local function UpdateAllLeaderboards(): ()
@@ -894,6 +918,26 @@ local function CreateLeaderboardModule(
 		ForgetUserKeys(userId)
 	end
 
+	local function QueueOfflineScore(statName: string, userId: number, value: number): ()
+		if not config.Leaderboard.Enabled or not IsStatTracked(statName) then
+			return
+		end
+
+		local store = leaderboardStores[statName]
+		if not store or typeof(value) ~= "number" then
+			return
+		end
+
+		for _, player in Players:GetPlayers() do
+			if player.UserId == userId then
+				return
+			end
+		end
+
+		QueueStatValue(statName, store, userId, value)
+		MarkReleaseAfterWrite(GetWriteKey(statName, userId), userId)
+	end
+
 	local function CancelPeriodicUpdates(): ()
 		CancelThread(initialSyncThread)
 		initialSyncThread = nil
@@ -906,6 +950,8 @@ local function CreateLeaderboardModule(
 	return {
 		InitializeLeaderboards = InitializeLeaderboards,
 		IsStatTracked = IsStatTracked,
+		GetTrackedStatsUnder = GetTrackedStatsUnder,
+		QueueOfflineScore = QueueOfflineScore,
 		UpdateAllLeaderboards = UpdateAllLeaderboards,
 		GetLeaderboardInternal = GetLeaderboardInternal,
 		UpdateReplicaLeaderboardScore = UpdateReplicaLeaderboardScore,

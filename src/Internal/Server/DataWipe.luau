@@ -193,7 +193,14 @@ function DataWipe.WipeOfflinePlayerData(
 	cleanData(profile.Data, config.Profile.Template)
 
 	local wipeSuccess = pcall(function()
-		for key, value in config.Profile.Template do
+		local template = config.Profile.Template
+		for key in profile.Data do
+			if template[key] == nil and markerState.roots[key] == nil then
+				profile.Data[key] = nil
+			end
+		end
+
+		for key, value in template do
 			profile.Data[key] = if typeof(value) == "table" then Utils.DeepClone(value) else value
 		end
 		DataWipe.RestoreMigrationMarker(profile.Data, markerState)

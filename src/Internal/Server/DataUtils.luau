@@ -40,13 +40,107 @@ function DataUtils.GetNestedValue(data: any, pathKeys: {string}): any
 		if typeof(current) ~= "table" then
 			return nil
 		end
-		current = current[key]
-		if current == nil then
-			return nil
+		local nextValue = current[key]
+		if nextValue == nil then
+			local numericKey = tonumber(key)
+			if numericKey == nil then
+				return nil
+			end
+			nextValue = current[numericKey]
+			if nextValue == nil then
+				return nil
+			end
 		end
+		current = nextValue
 	end
 
 	return current
+end
+
+function DataUtils.ResolveKey(container: any, key: any): any
+	if typeof(key) ~= "string" or container[key] ~= nil then
+		return key
+	end
+
+	local numericKey = tonumber(key)
+	if numericKey == nil or numericKey < 1 or numericKey % 1 ~= 0 then
+		return key
+	end
+
+	if container[numericKey] ~= nil then
+		return numericKey
+	end
+
+	local length = #container
+	if length > 0 and numericKey == length + 1 then
+		return numericKey
+	end
+
+	return key
+end
+
+function DataUtils.ResolvePathKeys(data: any, pathKeys: {string}): {any}
+	local resolved: {any}? = nil
+	local current = data
+
+	for i = 1, #pathKeys do
+		if typeof(current) ~= "table" then
+			break
+		end
+
+		local key = pathKeys[i]
+		local child = current[key]
+		if child ~= nil then
+			current = child
+			continue
+		end
+
+		local resolvedKey = DataUtils.ResolveKey(current, key)
+		if resolvedKey ~= key then
+			if resolved == nil then
+				resolved = table.clone(pathKeys) :: {any}
+			end
+			(resolved :: {any})[i] = resolvedKey
+		end
+
+		current = current[resolvedKey]
+	end
+
+	return resolved or pathKeys
+end
+
+function DataUtils.CanSetNestedValue(data: any, pathKeys: {any}): boolean
+	if typeof(data) ~= "table" then
+		return false
+	end
+
+	local current = data
+	for i = 1, #pathKeys - 1 do
+		local child = current[pathKeys[i]]
+		if child == nil then
+			return true
+		end
+		if typeof(child) ~= "table" then
+			return false
+		end
+		current = child
+	end
+
+	return true
+end
+
+local function IsIntegerKeyed(value: any): boolean
+	if next(value) == nil then
+		return false
+	end
+
+	for key in value do
+		if typeof(key) ~= "number" or key % 1 ~= 0 then
+			return false
+		end
+	end
+
+	return true
 end
 
 local function BuildKeepRootLookup(keepRoots: {string}?): {[string]: boolean}?
@@ -83,7 +177,7 @@ function DataUtils.CleanData(data: any, template: any, keepRoots: {string}?): ()
 		if template[key] == nil then
 			data[key] = nil
 		elseif typeof(data[key]) == "table" and typeof(template[key]) == "table" then
-			if next(template[key]) == nil then
+			if next(template[key]) == nil or IsIntegerKeyed(template[key]) or IsIntegerKeyed(data[key]) then
 				continue
 			end
 

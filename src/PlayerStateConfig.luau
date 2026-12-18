@@ -37,7 +37,7 @@ local Config = {
 			Name = "PlayerData_0.03",
 
 			-- Scope: "Production" for live data, "Testing" for mock data that won't save
-			Scope = "Testing",
+			Scope = "Production",
 		},
 
 		-- Check documentation migration instructions for info
@@ -99,6 +99,11 @@ local Config = {
 
 		ServerOnlyRoots = {
 			"Server",
+		},
+
+		ClientOfflineData = {
+			AllowOffline = false,
+			CanRead = nil,
 		},
 
 		LeaderstatsOrder = {

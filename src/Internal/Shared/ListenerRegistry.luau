@@ -110,6 +110,44 @@ local function FireWithRead(
 	callback(readValue(pathKeys, pathOrKey), oldValue, info)
 end
 
+local function ReadShifted(
+	readValue: (pathKeys: {string}, pathOrKey: string) -> any,
+	pathKeys: {string},
+	keyIndex: number,
+	slot: number
+): any
+	local shiftedKeys = table.clone(pathKeys)
+	shiftedKeys[keyIndex] = tostring(slot)
+	return readValue(shiftedKeys, table.concat(shiftedKeys, "."))
+end
+
+local function FireShifted(
+	callback: Callback,
+	readValue: (pathKeys: {string}, pathOrKey: string) -> any,
+	pathKeys: {string},
+	pathOrKey: string,
+	action: string,
+	path: {any},
+	removedValue: any,
+	index: number,
+	slot: number,
+	pathLength: number
+): ()
+	local newValue = readValue(pathKeys, pathOrKey)
+	local oldValue: any
+	if action == "TableInsert" then
+		oldValue = ReadShifted(readValue, pathKeys, pathLength + 1, slot + 1)
+	elseif slot == index then
+		oldValue = WalkFrom(removedValue, pathKeys, pathLength + 2)
+	else
+		oldValue = ReadShifted(readValue, pathKeys, pathLength + 1, slot - 1)
+	end
+
+	if newValue ~= oldValue or typeof(newValue) == "table" or typeof(oldValue) == "table" then
+		callback(newValue, oldValue, {action = action, path = path, index = index})
+	end
+end
+
 local function FireRoot(listener: Listener, action: string, path: {any}, param1: any, param2: any): ()
 	local callback = listener.callback
 
@@ -155,6 +193,11 @@ local function FirePath(
 		elseif action == "SetValues" then
 			if typeof(param1) == "table" and LookupKey(param1, pathKeys[pathLength + 1]) ~= nil then
 				Spawn(FireWithRead, callback, readValue, pathKeys, listener.pathOrKey, nil, {action = "SetValues", path = table.clone(path)})
+			end
+		elseif action == "TableInsert" or action == "TableRemove" then
+			local slot = tonumber(pathKeys[pathLength + 1])
+			if slot ~= nil and typeof(param2) == "number" and slot >= param2 then
+				Spawn(FireShifted, callback, readValue, pathKeys, listener.pathOrKey, action, table.clone(path), param1, param2, slot, pathLength)
 			end
 		end
 		return

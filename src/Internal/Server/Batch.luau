@@ -18,7 +18,8 @@ local function CreateBatchModule(
 	getPathKeys: (path: string) -> {string},
 	validateReplica: (replica: any?) -> boolean,
 	getReplica: (player: Player) -> any?,
-	onBatchCommitted: ((Player, {BatchOperation}) -> ())?
+	onBatchCommitted: ((Player, {BatchOperation}) -> ())?,
+	resolvePathKeys: ((data: any, pathKeys: {string}) -> {any})?
 ): BatchModule
 	local batchOperations: {[Player]: {BatchOperation}} = {}
 	local batchScheduled: {[Player]: thread?} = {}
@@ -46,10 +47,18 @@ local function CreateBatchModule(
 		local pathStrings: {string} = table.create(operationCount) :: any
 		local lastIndexByPath: {[string]: number} = {}
 		local hasDuplicatePaths = false
+		local resolvedOps: {[number]: boolean} = {}
 
 		for i = 1, operationCount do
 			local pathString = playerBatch[i].path
 			local pathKeys = getPathKeys(pathString)
+			if resolvePathKeys ~= nil and #pathKeys >= 2 then
+				local resolved = resolvePathKeys(replica.Data, pathKeys)
+				if resolved ~= pathKeys then
+					pathKeys = resolved :: any
+					resolvedOps[i] = true
+				end
+			end
 			pathKeysList[i] = pathKeys
 			pathStrings[i] = pathString
 			if lastIndexByPath[pathString] ~= nil then
@@ -150,7 +159,7 @@ local function CreateBatchModule(
 				local pathKeys = pathKeysList[i]
 				local value = playerBatch[i].value
 
-				if value == nil or #pathKeys == 0 or #pathKeys > 2 then
+				if value == nil or #pathKeys == 0 or #pathKeys > 2 or resolvedOps[i] then
 					singleOps[#singleOps + 1] = {path = pathKeys, value = value}
 				elseif #pathKeys == 1 then
 					rootLevelOps[pathKeys[1]] = value

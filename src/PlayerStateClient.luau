@@ -18,7 +18,7 @@ end
 
 local DefaultData = require(script.Parent.DefaultData)
 local ReplicaClient = require(script.Parent.Replica.ReplicaClient)
-local Config = require(script.Parent.PlayerStateConfig)
+local Config = require(script.Parent.Internal.Shared.ConfigResolver).Resolve(script.Parent.PlayerStateConfig) :: any
 
 local Utils = require(script.Parent.Internal.Shared.Utils)
 local CreatePathCache = require(script.Parent.Internal.Shared.PathCache)
@@ -225,7 +225,7 @@ function PlayerState.Get(key: string): any
 	end
 	if string.find(key, ".", 1, true) then
 		warn(`[PlayerState] Detected path syntax in Get() call. Use GetPath() instead for nested paths like "{key}"`)
-		return false
+		return nil
 	end
 
 	return CloneIfTable((localReplica :: ReplicaInstance).Data[key])

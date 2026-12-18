@@ -18,7 +18,7 @@ local DefaultData = require(script.Parent.DefaultData)
 local ProfileService = require(script.Parent.ProfileStore)
 local ReplicaServer = require(script.Parent.Replica.ReplicaServer)
 local Signal = require(script.Parent.Replica.Signal)
-local Config = require(script.Parent.PlayerStateConfig)
+local Config = require(script.Parent.Internal.Shared.ConfigResolver).Resolve(script.Parent.PlayerStateConfig) :: any
 
 local CreatePathCache = require(script.Parent.Internal.Shared.PathCache)
 local ListenerRegistry = require(script.Parent.Internal.Shared.ListenerRegistry)
@@ -218,7 +218,7 @@ local mutationBlockedByPlayer: {[Player]: boolean} = {}
 local initInFlight: {[Player]: boolean} = {}
 local releasingPlayers: {[Player]: boolean} = {}
 local pendingReadyConnections: {[Player]: any} = {}
-local reopenAttempts: {[Player]: number} = {}
+local saveDataThrottles: {[Player]: {lastSaveAt: number, deferred: thread?}} = {}
 local releasedPlayers: {[Player]: boolean} = {}
 local endedProfiles: {[any]: boolean} = setmetatable({}, { __mode = "k" }) :: any
 local playerRegistries: {[Player]: any} = {}
@@ -229,7 +229,7 @@ local profileStore: ProfileStoreInstance
 local leaderboardPeriodicStarted = false
 local isShuttingDown = false
 
-local MAX_REOPEN_ATTEMPTS = 3
+local SAVE_DATA_MIN_INTERVAL = 6
 local START_SESSION_TIMEOUT = 120
 local RELEASE_FLAG_LIFETIME = 10
 
@@ -276,6 +276,36 @@ end
 
 local function _IsUnchangedPrimitive(current: any, value: any): boolean
 	return current == value and typeof(value) ~= "table" and value == value
+end
+
+local function _RejectInvalidNumber(value: any, apiName: string, path: string): boolean
+	if Validation.IsInvalidNumber(value) then
+		warn(`[PlayerState] {apiName} rejected {value} at "{path}": NaN and infinite numbers can't be saved`)
+		return true
+	end
+
+	return false
+end
+
+local function _IsValidWritePath(path: any): boolean
+	if type(path) ~= "string" or path == "" then
+		return false
+	end
+
+	return string.byte(path, 1) ~= 46 and string.byte(path, -1) ~= 46 and string.find(path, "..", 1, true) == nil
+end
+
+local function _ResolveArrayPathKeys(profile: ProfileStoreProfile, path: string): any
+	local pathKeys = GetPathKeys(path)
+	if #pathKeys < 2 then
+		return pathKeys
+	end
+
+	return DataUtils.ResolvePathKeys(_DataForRoot(profile, pathKeys[1]), pathKeys)
+end
+
+local function _IsArrayIndex(index: any, maxIndex: number): boolean
+	return type(index) == "number" and index >= 1 and index <= maxIndex and index % 1 == 0
 end
 
 local function GetNestedValue(data: any, path: string): any
@@ -359,6 +389,20 @@ local LeaderboardModule = CreateLeaderboardModule(
 	GetNestedValue
 )
 
+local function _SyncTrackedUnder(replica: any, path: string): ()
+	local statNames = LeaderboardModule.GetTrackedStatsUnder(path)
+	if statNames == nil then
+		return
+	end
+
+	for _, statName in statNames do
+		local value = GetNestedValue(replica.Data, statName)
+		if typeof(value) == "number" then
+			LeaderboardModule.UpdateReplicaLeaderboardScore(replica, statName, value)
+		end
+	end
+end
+
 local BatchModule = CreateBatchModule(
 	CONFIG,
 	GetPathKeys,
@@ -379,9 +423,12 @@ local BatchModule = CreateBatchModule(
 		for _, op in operations do
 			if LeaderboardModule.IsStatTracked(op.path) and typeof(op.value) == "number" then
 				LeaderboardModule.UpdateReplicaLeaderboardScore(replica, op.path, op.value :: number)
+			else
+				_SyncTrackedUnder(replica, op.path)
 			end
 		end
-	end
+	end,
+	DataUtils.ResolvePathKeys
 )
 
 local PlayerDataToken = ReplicaServer.Token("PlayerData") :: any
@@ -473,7 +520,7 @@ local function _WaitForPlayerData(player: Player, maxWaitTime: number?): boolean
 	local deadline = os.clock() + waitTime
 
 	while not PlayerState.IsPlayerDataReady(player) do
-		if player.Parent ~= Players then
+		if player.Parent ~= Players or releasingPlayers[player] then
 			return false
 		end
 
@@ -789,28 +836,76 @@ function PlayerState.Init(player: Player, existingData: PlayerData?): boolean
 		_WakeDataWaiters(player)
 	end
 
-	local function openSession(): ProfileStoreProfile?
+	local function startSession(): (boolean, any)
 		local sessionStart = os.clock()
-		local ok, profOrErr = pcall(function()
-			return profileStore:StartSessionAsync(profileKey, {
-				Cancel = function(): boolean
-					return isLoadCancelled() or os.clock() - sessionStart >= START_SESSION_TIMEOUT
-				end,
-			})
+		local sessionOptions = {
+			Cancel = function(): boolean
+				return isLoadCancelled() or os.clock() - sessionStart >= START_SESSION_TIMEOUT
+			end,
+		}
+
+		if not isMutationBlocked then
+			return pcall(function()
+				return profileStore:StartSessionAsync(profileKey, sessionOptions)
+			end)
+		end
+
+		local readOk, viewedProfile = pcall(function()
+			return profileStore:GetAsync(profileKey)
 		end)
+		if not readOk then
+			return false, viewedProfile
+		end
+
+		local viewStore = (profileStore :: any).Mock or profileStore
+		local ok, prof = pcall(function()
+			return viewStore:StartSessionAsync(`PlayerStateView_{effectiveProfileUserId}_{player.UserId}`, sessionOptions)
+		end)
+		if not ok or not prof then
+			return ok, prof
+		end
+
+		local viewedData = if viewedProfile then viewedProfile.Data else nil
+		if typeof(viewedData) == "table" then
+			local data = prof.Data :: any
+			table.clear(data)
+			for key, value in Utils.DeepClone(viewedData) do
+				data[key] = value
+			end
+		else
+			warn(`[PlayerState] No saved data found for viewed user {effectiveProfileUserId}; showing default data.`)
+		end
+
+		return true, prof
+	end
+
+	local function openSession(): (ProfileStoreProfile?, string?)
+		local ok, profOrErr = startSession()
 
 		if not ok or not profOrErr then
 			if not isLoadCancelled() then
 				warn(`[PlayerState] StartSession failed for {player.Name}: {profOrErr}`)
 			end
-			return nil
+			return nil, nil
 		end
 
 		local prof: ProfileStoreProfile = profOrErr
 		local migrationResult: MigrationResultInfo
+		local loadedSnapshot = Utils.DeepClone(prof.Data)
+
+		local function releaseUnchanged(): ()
+			local data = prof.Data :: any
+			if typeof(data) == "table" and typeof(loadedSnapshot) == "table" then
+				table.clear(data)
+				for key, value in loadedSnapshot do
+					data[key] = value
+				end
+			end
+			pcall(prof.EndSession, prof)
+		end
 
 		local setupOk, setupErr = pcall(function()
-			prof:AddUserId(player.UserId)
+			prof:AddUserId(effectiveProfileUserId)
 			prof:Reconcile()
 
 			if CONFIG.CleanExtraFields then
@@ -830,22 +925,31 @@ function PlayerState.Init(player: Player, existingData: PlayerData?): boolean
 				DataUtils.CleanData(prof.Data, CONFIG.Profile.Template, CLEAN_KEEP_ROOTS)
 			end
 
+			local templateLeaderstats = (CONFIG.Profile.Template :: any).leaderstats
+			if typeof(templateLeaderstats) == "table" then
+				(prof.Data :: any).leaderstats = Utils.DeepClone(templateLeaderstats)
+			end
+
 			DataUtils.RemoveRuntimeRoots(prof.Data, RUNTIME_NON_PERSISTENT_ROOTS)
 			DataUtils.ApplyRuntimeRootDefaults(prof.Data, CONFIG.Profile.Template, RUNTIME_NON_PERSISTENT_ROOTS)
 		end)
 
 		if not setupOk then
 			warn(`[PlayerState] Profile setup failed for {player.Name}: {setupErr}`)
-			pcall(prof.EndSession, prof)
-			return nil
+			releaseUnchanged()
+			return nil, nil
+		end
+
+		if migrationResult.reason == "fetch_failed" then
+			warn(`[PlayerState] Legacy data for {player.Name} could not be read; releasing the session so it can be migrated on rejoin`)
+			releaseUnchanged()
+			return nil, "legacy_fetch_failed"
 		end
 
 		MigrationResult:Fire(player, migrationResult, prof.Data)
 
-		return prof
+		return prof, nil
 	end
-
-	local bindProfileHooks: (profile: ProfileStoreProfile) -> ()
 
 	local function bindMessageHandler(profile: ProfileStoreProfile)
 		profile:MessageHandler(function(message, processed)
@@ -862,10 +966,24 @@ function PlayerState.Init(player: Player, existingData: PlayerData?): boolean
 			end
 
 			if message.Type == "SetData" then
-				if not PlayerState.SetPath(player, message.Path, message.Value) then
-					warn(`[PlayerState] Offline SetData message for "{message.Path}" could not be applied for {player.Name}`)
+				local path = message.Path
+				if
+					type(path) ~= "string"
+					or path == ""
+					or _IsLeaderstatsPath(path)
+					or DataUtils.IsPathInRuntimeRoots(path, RUNTIME_NON_PERSISTENT_ROOTS)
+					or Validation.IsInvalidNumber(message.Value)
+				then
+					warn(`[PlayerState] Dropped invalid offline SetData message for "{path}" for {player.Name}`)
+					processed()
+					return
 				end
-				processed()
+
+				if PlayerState.SetPath(player, path, message.Value) then
+					processed()
+				else
+					warn(`[PlayerState] Offline SetData message for "{path}" could not be applied for {player.Name}; it will be retried on the next load`)
+				end
 			elseif message.Type == "WipeData" then
 				local template: {[string]: unknown} = CONFIG.Profile.Template :: any
 				local data = profile.Data :: any
@@ -892,7 +1010,7 @@ function PlayerState.Init(player: Player, existingData: PlayerData?): boolean
 		end)
 	end
 
-	bindProfileHooks = function(profile: ProfileStoreProfile)
+	local function bindProfileHooks(profile: ProfileStoreProfile)
 		profile.OnSessionEnd:Connect(function()
 			if loadedProfiles[profile] then
 				loadedProfiles[profile] = nil
@@ -903,45 +1021,21 @@ function PlayerState.Init(player: Player, existingData: PlayerData?): boolean
 				return
 			end
 
-			task.delay(2, function()
-				if _IsShuttingDown() or releasingPlayers[player] or not player:IsDescendantOf(Players) then
-					return
-				end
-
-				if profiles[player] ~= profile then
-					return
-				end
-
-				local attempts = (reopenAttempts[player] or 0) + 1
-				reopenAttempts[player] = attempts
-				if attempts > MAX_REOPEN_ATTEMPTS then
-					player:Kick("Profile session ended - rejoin to continue playing")
-					return
-				end
-
-				local newProfile = openSession()
-
-				if newProfile then
-					if _IsShuttingDown() or releasingPlayers[player] or not player:IsDescendantOf(Players) then
-						pcall(newProfile.EndSession, newProfile)
-						return
-					end
-
-					bindProfileHooks(newProfile)
-					attach(newProfile)
-					bindMessageHandler(newProfile)
-				elseif player:IsDescendantOf(Players) and not _IsShuttingDown() then
-					player:Kick("Profile session ended - rejoin to continue playing")
-				end
-			end)
+			if player:IsDescendantOf(Players) then
+				player:Kick("Profile session ended - rejoin to continue playing")
+			end
 		end)
 	end
 
-	local profile = openSession()
+	local profile, failureReason = openSession()
 	if not profile then
 		initInFlight[player] = nil
 		if player:IsDescendantOf(Players) and not _IsShuttingDown() then
-			player:Kick("Failed to load data - please rejoin")
+			if failureReason == "legacy_fetch_failed" then
+				player:Kick("Couldn't load your saved data - please rejoin")
+			else
+				player:Kick("Failed to load data - please rejoin")
+			end
 		end
 
 		return false
@@ -1040,11 +1134,25 @@ local function _SetPathKeysInternal(player: Player, profile: ProfileStoreProfile
 		return false
 	end
 
+	if _RejectInvalidNumber(value, "SetPath", path) then
+		return false
+	end
+
+	if not _IsValidWritePath(path) then
+		warn(`[PlayerState] SetPath rejected invalid path "{path}"`)
+		return false
+	end
+
 	local keyCount = #pathKeys
 	local root = pathKeys[1]
 
 	if HAS_SERVER_ONLY and SERVER_ONLY_ROOT_LOOKUP[root] == true then
-		DataUtils.SetNestedValue(profile.Data, pathKeys, value)
+		local resolvedKeys = DataUtils.ResolvePathKeys(profile.Data, pathKeys)
+		if not DataUtils.CanSetNestedValue(profile.Data, resolvedKeys) then
+			warn(`[PlayerState] SetPath operation failed for {player.Name}: "{path}" goes through a value that is not a table`)
+			return false
+		end
+		DataUtils.SetNestedValue(profile.Data, resolvedKeys :: any, value)
 		return true
 	end
 
@@ -1074,6 +1182,8 @@ local function _SetPathKeysInternal(player: Player, profile: ProfileStoreProfile
 
 		if shouldSyncLeaderboard then
 			LeaderboardModule.UpdateReplicaLeaderboardScore(replica, path, value :: number)
+		else
+			_SyncTrackedUnder(replica, path)
 		end
 
 		return true
@@ -1084,6 +1194,8 @@ local function _SetPathKeysInternal(player: Player, profile: ProfileStoreProfile
 	end
 
 	_FlushPendingBatch(player)
+
+	pathKeys = DataUtils.ResolvePathKeys(data, pathKeys) :: any
 
 	local node: any = replica.Data
 	local missingIndex: number? = nil
@@ -1153,6 +1265,8 @@ local function _SetPathKeysInternal(player: Player, profile: ProfileStoreProfile
 
 	if shouldSyncLeaderboard then
 		LeaderboardModule.UpdateReplicaLeaderboardScore(replica, path, value :: number)
+	else
+		_SyncTrackedUnder(replica, path)
 	end
 
 	return true
@@ -1175,6 +1289,10 @@ function PlayerState.Set(player: Player, key: string, value: any): boolean
 
 	if _IsLeaderstatsPath(key) then
 		warn(`[PlayerState] Cannot directly modify leaderstats. Change the actual data source that the leaderstat references instead.`)
+		return false
+	end
+
+	if _RejectInvalidNumber(value, "Set", key) then
 		return false
 	end
 
@@ -1207,6 +1325,8 @@ function PlayerState.Set(player: Player, key: string, value: any): boolean
 
 	if typeof(value) == "number" and LeaderboardModule.IsStatTracked(key) then
 		LeaderboardModule.UpdateReplicaLeaderboardScore(replica, key, value :: number)
+	else
+		_SyncTrackedUnder(replica, key)
 	end
 
 	return true
@@ -1350,7 +1470,30 @@ function PlayerState.SetSharedPath(path: ValuePath, value: any): boolean
 		return false
 	end
 
-	local pathKeys = if string.find(path, ".", 1, true) then table.clone(GetPathKeys(path)) else {path}
+	local pathKeys: {any} = if string.find(path, ".", 1, true) then table.clone(DataUtils.ResolvePathKeys(sharedReplica.Data, GetPathKeys(path))) else {path}
+
+	local node: any = sharedReplica.Data
+	for i = 1, #pathKeys - 1 do
+		local child = node[pathKeys[i]]
+		if child == nil then
+			local subtree = CloneForReplica(value)
+			for j = #pathKeys, i + 1, -1 do
+				subtree = { [pathKeys[j]] = subtree }
+			end
+
+			if not _ReplicaWrite(sharedReplica.Set, sharedReplica, table.move(pathKeys, 1, i, 1, {}), subtree) then
+				warn("[PlayerState] SetSharedPath operation failed")
+				return false
+			end
+
+			return true
+		end
+		if typeof(child) ~= "table" then
+			break
+		end
+		node = child
+	end
+
 	if not _ReplicaWrite(sharedReplica.Set, sharedReplica, pathKeys, CloneForReplica(value)) then
 		warn("[PlayerState] SetSharedPath operation failed")
 		return false
@@ -1418,11 +1561,24 @@ function PlayerState.SetValues(player: Player, values: {[string]: any}): boolean
 
 	local replicatedValues: {[string]: any} = {}
 
-	for key, _ in values do
+	local hasReplicatedKey = false
+	for key, value in values do
 		if _IsLeaderstatsPath(key) then
 			warn(`[PlayerState] Cannot directly modify leaderstats key "{key}" in SetValues. Change the actual data source that the leaderstat references instead.`)
 			return false
 		end
+
+		if _RejectInvalidNumber(value, "SetValues", key) then
+			return false
+		end
+
+		if not hasReplicatedKey and not IsServerOnlyRoot(key) then
+			hasReplicatedKey = true
+		end
+	end
+
+	if hasReplicatedKey then
+		_FlushPendingBatch(player)
 	end
 
 	local data = profile.Data :: any
@@ -1443,10 +1599,8 @@ function PlayerState.SetValues(player: Player, values: {[string]: any}): boolean
 		return true
 	end
 
-	_FlushPendingBatch(player)
-
 	if not _ReplicaWrite(replica.SetValues, replica, {}, replicatedValues) then
-		for key in replicatedValues do
+		for key in values do
 			local target = if capture ~= nil and RUNTIME_ROOT_LOOKUP[key] == true then capture else data
 			target[key] = previousValues[key]
 		end
@@ -1457,6 +1611,8 @@ function PlayerState.SetValues(player: Player, values: {[string]: any}): boolean
 	for key, value in replicatedValues do
 		if typeof(value) == "number" and LeaderboardModule.IsStatTracked(key) then
 			LeaderboardModule.UpdateReplicaLeaderboardScore(replica, key, value :: number)
+		else
+			_SyncTrackedUnder(replica, key)
 		end
 	end
 
@@ -1469,11 +1625,49 @@ local function _BatchSetValuesInternal(player: Player, profile: ProfileStoreProf
 			warn(`[PlayerState] Cannot directly modify leaderstats path "{operation.path}" in BatchSetValues. Change the actual data source that the leaderstat references instead.`)
 			return false
 		end
+
+		if _RejectInvalidNumber(operation.value, "BatchSetValues", operation.path) then
+			return false
+		end
+
+		if not _IsValidWritePath(operation.path) then
+			warn(`[PlayerState] BatchSetValues rejected invalid path "{operation.path}"`)
+			return false
+		end
+	end
+
+	local batchPaths: {[string]: boolean} = {}
+	for _, operation in operations do
+		local pathKeys = GetPathKeys(operation.path)
+		if #pathKeys >= 2 then
+			local coveredByEarlierOp = false
+			local prefix = pathKeys[1]
+			for depth = 1, #pathKeys - 1 do
+				if depth > 1 then
+					prefix = prefix .. "." .. pathKeys[depth]
+				end
+				if batchPaths[prefix] then
+					coveredByEarlierOp = true
+					break
+				end
+			end
+
+			if not coveredByEarlierOp then
+				local data = _DataForRoot(profile, pathKeys[1])
+				if not DataUtils.CanSetNestedValue(data, DataUtils.ResolvePathKeys(data, pathKeys)) then
+					warn(`[PlayerState] BatchSetValues failed for {player.Name}: "{operation.path}" goes through a value that is not a table`)
+					return false
+				end
+			end
+		end
+		batchPaths[operation.path] = true
 	end
 
 	for _, operation in operations do
 		local pathKeys = GetPathKeys(operation.path)
-		DataUtils.SetNestedValue(_DataForRoot(profile, pathKeys[1]), pathKeys, operation.value)
+		local data = _DataForRoot(profile, pathKeys[1])
+		local resolvedKeys = if #pathKeys >= 2 then DataUtils.ResolvePathKeys(data, pathKeys) else pathKeys
+		DataUtils.SetNestedValue(data, resolvedKeys :: any, operation.value)
 
 		if not IsServerOnlyPath(operation.path) then
 			BatchModule.ScheduleBatchOperation(player, {
@@ -1569,7 +1763,11 @@ function PlayerState.AddToArray(player: Player, arrayPath: ArrayPath, item: any)
 		return false
 	end
 
-	local pathKeys = GetPathKeys(arrayPath)
+	if _RejectInvalidNumber(item, "AddToArray", arrayPath) then
+		return false
+	end
+
+	local pathKeys = _ResolveArrayPathKeys(profile, arrayPath)
 	local array = DataUtils.GetNestedValue(_DataForRoot(profile, pathKeys[1]), pathKeys)
 	if typeof(array) ~= "table" then
 		warn(`[PlayerState] AddToArray path "{arrayPath}" is not an array for {player.Name}`)
@@ -1592,6 +1790,8 @@ function PlayerState.AddToArray(player: Player, arrayPath: ArrayPath, item: any)
 		return false
 	end
 
+	_SyncTrackedUnder(replica, arrayPath)
+
 	return success
 end
 
@@ -1601,10 +1801,15 @@ function PlayerState.RemoveFromArray(player: Player, arrayPath: ArrayPath, index
 		return false
 	end
 
-	local pathKeys = GetPathKeys(arrayPath)
+	local pathKeys = _ResolveArrayPathKeys(profile, arrayPath)
 	local array = DataUtils.GetNestedValue(_DataForRoot(profile, pathKeys[1]), pathKeys)
 	if typeof(array) ~= "table" then
 		warn(`[PlayerState] RemoveFromArray path "{arrayPath}" is not an array for {player.Name}`)
+		return false
+	end
+
+	if not _IsArrayIndex(index, #array) then
+		warn(`[PlayerState] RemoveFromArray index {index} is out of range for "{arrayPath}" ({#array} items) for {player.Name}`)
 		return false
 	end
 
@@ -1631,6 +1836,8 @@ function PlayerState.RemoveFromArray(player: Player, arrayPath: ArrayPath, index
 		return false
 	end
 
+	_SyncTrackedUnder(replica, arrayPath)
+
 	return success
 end
 
@@ -1640,10 +1847,19 @@ function PlayerState.UpdateArrayItem(player: Player, arrayPath: ArrayPath, index
 		return false
 	end
 
-	local pathKeys = GetPathKeys(arrayPath)
+	if _RejectInvalidNumber(newItem, "UpdateArrayItem", arrayPath) then
+		return false
+	end
+
+	local pathKeys = _ResolveArrayPathKeys(profile, arrayPath)
 	local array = DataUtils.GetNestedValue(_DataForRoot(profile, pathKeys[1]), pathKeys)
 	if typeof(array) ~= "table" then
 		warn(`[PlayerState] UpdateArrayItem path "{arrayPath}" is not an array for {player.Name}`)
+		return false
+	end
+
+	if not _IsArrayIndex(index, #array + 1) then
+		warn(`[PlayerState] UpdateArrayItem index {index} is out of range for "{arrayPath}" ({#array} items) for {player.Name}`)
 		return false
 	end
 
@@ -1664,6 +1880,8 @@ function PlayerState.UpdateArrayItem(player: Player, arrayPath: ArrayPath, index
 		return false
 	end
 
+	_SyncTrackedUnder(replica, arrayPath)
+
 	return true
 end
 
@@ -1673,12 +1891,21 @@ function PlayerState.SetInDict(player: Player, dictPath: DictPath, key: string |
 		return false
 	end
 
+	if _RejectInvalidNumber(value, "SetInDict", dictPath) then
+		return false
+	end
+
 	local stringKey = if typeof(key) == "number" then tostring(key) else key
-	local pathKeys = GetPathKeys(dictPath)
+	local pathKeys = _ResolveArrayPathKeys(profile, dictPath)
 	local prior = DataUtils.GetNestedValue(_DataForRoot(profile, pathKeys[1]), pathKeys)
 
 	if prior ~= nil and typeof(prior) ~= "table" then
 		warn(`[PlayerState] SetInDict path "{dictPath}" is not a dictionary for {player.Name}`)
+		return false
+	end
+
+	if prior == nil and not DataUtils.CanSetNestedValue(_DataForRoot(profile, pathKeys[1]), pathKeys) then
+		warn(`[PlayerState] SetInDict failed for {player.Name}: "{dictPath}" goes through a value that is not a table`)
 		return false
 	end
 
@@ -1726,6 +1953,8 @@ function PlayerState.SetInDict(player: Player, dictPath: DictPath, key: string |
 	if prior == nil then
 		warn(`[PlayerState] Created new dictionary at path "{dictPath}" for {player.Name}`)
 	end
+
+	_SyncTrackedUnder(replica, dictPath)
 
 	return true
 end
@@ -1775,7 +2004,7 @@ function PlayerState.RemoveFromDict(player: Player, dictPath: DictPath, key: str
 	end
 
 	local stringKey = if typeof(key) == "number" then tostring(key) else key
-	local pathKeys = GetPathKeys(dictPath)
+	local pathKeys = _ResolveArrayPathKeys(profile, dictPath)
 	local dict = DataUtils.GetNestedValue(_DataForRoot(profile, pathKeys[1]), pathKeys)
 
 	if typeof(dict) ~= "table" then
@@ -1800,6 +2029,8 @@ function PlayerState.RemoveFromDict(player: Player, dictPath: DictPath, key: str
 		warn(`[PlayerState] RemoveFromDict failed - path is not a dictionary for {player.Name}`)
 		return false
 	end
+
+	_SyncTrackedUnder(replica, dictPath)
 
 	return true
 end
@@ -1869,8 +2100,22 @@ function PlayerState.GetOfflineData(userId: number): PlayerData?
 end
 
 function PlayerState.SetOfflineData(userId: number, path: string, value: any): boolean
+	if not _IsValidWritePath(path) then
+		warn(`[PlayerState] SetOfflineData rejected invalid path "{path}"`)
+		return false
+	end
+
+	if _IsLeaderstatsPath(path) then
+		warn(`[PlayerState] Cannot set offline value for leaderstats path "{path}". Change the actual data source that the leaderstat references instead.`)
+		return false
+	end
+
 	if DataUtils.IsPathInRuntimeRoots(path, RUNTIME_NON_PERSISTENT_ROOTS) then
 		warn(`[PlayerState] Cannot set offline value for runtime-only path "{path}"`)
+		return false
+	end
+
+	if _RejectInvalidNumber(value, "SetOfflineData", path) then
 		return false
 	end
 
@@ -1887,6 +2132,25 @@ function PlayerState.SetOfflineData(userId: number, path: string, value: any): b
 		function(data: any, template: any)
 			if CONFIG.CleanExtraFields then
 				DataUtils.CleanData(data, template, CLEAN_KEEP_ROOTS)
+			end
+		end,
+		function(data: any)
+			local statNames: {string} = {}
+			if LeaderboardModule.IsStatTracked(path) then
+				table.insert(statNames, path)
+			end
+			local nested = LeaderboardModule.GetTrackedStatsUnder(path)
+			if nested ~= nil then
+				for _, statName in nested do
+					table.insert(statNames, statName)
+				end
+			end
+
+			for _, statName in statNames do
+				local score = GetNestedValue(data, statName)
+				if typeof(score) == "number" then
+					LeaderboardModule.QueueOfflineScore(statName, userId, score)
+				end
 			end
 		end
 	)
@@ -1934,7 +2198,39 @@ function PlayerState.SaveData(player: Player): boolean
 
 	BeforeSave:Fire(player, profile.Data)
 
-	return profile:IsActive()
+	if not profile:IsActive() then
+		return false
+	end
+
+	local throttle = saveDataThrottles[player]
+	if not throttle then
+		throttle = { lastSaveAt = -math.huge, deferred = nil }
+		saveDataThrottles[player] = throttle
+	end
+
+	if throttle.deferred then
+		return true
+	end
+
+	local now = os.clock()
+	local remaining = throttle.lastSaveAt + SAVE_DATA_MIN_INTERVAL - now
+	if remaining <= 0 then
+		throttle.lastSaveAt = now
+		profile:Save()
+		return true
+	end
+
+	throttle.deferred = task.delay(remaining, function()
+		throttle.deferred = nil
+		if saveDataThrottles[player] ~= throttle or profiles[player] ~= profile or not profile:IsActive() then
+			return
+		end
+
+		throttle.lastSaveAt = os.clock()
+		profile:Save()
+	end)
+
+	return true
 end
 
 function PlayerState.Increment(player: Player, path: ValuePath, amount: number?): boolean
@@ -2043,7 +2339,14 @@ Players.PlayerRemoving:Connect(function(player)
 	end
 	loadedProfileUserIds[player] = nil
 	mutationBlockedByPlayer[player] = nil
-	reopenAttempts[player] = nil
+	local saveThrottle = saveDataThrottles[player]
+	if saveThrottle then
+		saveDataThrottles[player] = nil
+		if saveThrottle.deferred then
+			task.cancel(saveThrottle.deferred)
+			saveThrottle.deferred = nil
+		end
+	end
 
 	if replicas[player] then
 		replicas[player]:Destroy()
@@ -2111,7 +2414,7 @@ DebugState.GetServerCounts = function(): {[string]: number}
 		initInFlight = count(initInFlight),
 		releasingPlayers = count(releasingPlayers),
 		pendingReadyConnections = count(pendingReadyConnections),
-		reopenAttempts = count(reopenAttempts),
+		saveDataThrottles = count(saveDataThrottles),
 		playerRegistries = count(playerRegistries),
 		dataWaiters = count(dataWaiters),
 		newReadyPlayerListeners = (ReplicaServer.NewReadyPlayer :: any):GetListenerCount(),
