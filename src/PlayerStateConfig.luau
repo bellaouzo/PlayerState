@@ -5,7 +5,8 @@
 --]]
 
 -- Libraries
-local DefaultData = require(script.Parent.DefaultData)
+local DefaultDataModule = script.Parent:FindFirstChild("DefaultData")
+local DefaultData = if DefaultDataModule then require(DefaultDataModule) else nil
 
 local Config = {
 	Server = {
@@ -61,6 +62,7 @@ local Config = {
 				manual = {
 					transform = nil, -- function(legacyData, template, player) -> table
 				},
+				kickOnFailure = false,
 				fetch = {
 					custom = nil, -- function(keyCandidates, userId, player) -> payload, keyUsed
 				},
@@ -90,6 +92,8 @@ local Config = {
 		-- How long to wait for player data to load before timing out (in seconds)
 		DataWaitTimeout = 10,
 
+		DataSizeWarningBytes = 3000000,
+
 		RuntimeNonPersistentRoots = {
 			"session",
 			"_LeaderboardRanks",
@@ -100,6 +104,8 @@ local Config = {
 		ServerOnlyRoots = {
 			"Server",
 		},
+
+		PublicRoots = {},
 
 		ClientOfflineData = {
 			AllowOffline = false,
@@ -133,6 +139,8 @@ local Config = {
 			SyncInterval = 60,
 			-- Full leaderboard write sweep (seconds): every online player × tracked stats. 0 = off; min 60 when enabled. Join, stat changes, leave, and shutdown still update scores.
 			FullLeaderboardWriteInterval = 600,
+
+			TimedStats = {},
 			UpdateOnPlayerLeave = true,
 		},
 	},
@@ -152,6 +160,8 @@ local Config = {
 
 		-- If enabled, Get/GetPath/GetFromDict will return deep copies of tables instead of references
 		AutoCloneTables = false,
+
+		SlowLoadWarningSeconds = 10,
 	},
 }
 

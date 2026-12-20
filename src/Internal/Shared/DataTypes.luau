@@ -1,11 +1,8 @@
 --!nocheck
 --!nolint UnknownGlobal
 
-local DefaultData = require(script.Parent.Parent.Parent.DefaultData)
-local Config = require(script.Parent.Parent.Parent.PlayerStateConfig)
-
-type PlayerData = typeof(DefaultData)
-type SharedData = typeof(Config.Server.SharedSession)
+type PlayerData = typeof(require(script.Parent.Parent.Parent.DefaultData))
+type SharedData = typeof(require(script.Parent.Parent.Parent.PlayerStateConfig).Server.SharedSession)
 
 type function DataPaths(root, mode, skip)
 	local wanted = mode:value()

@@ -26,7 +26,7 @@ local function getParentAndDictSlot(replicaData: any, pathKeys: {string}): (any?
 	return current, pathKeys[#pathKeys]
 end
 
-function Dict.SetInDict(replica: any, pathKeys: {string}, key: string, value: any): boolean
+function Dict.SetInDict(replica: any, pathKeys: {string}, key: string | number, value: any): boolean
 	local parent, slotKey = getParentAndDictSlot(replica.Data, pathKeys)
 	if parent == nil or slotKey == nil then
 		return false
@@ -35,7 +35,7 @@ function Dict.SetInDict(replica: any, pathKeys: {string}, key: string, value: an
 	local dict = parent[slotKey]
 
 	if typeof(dict) == "table" then
-		local fullPath = table.clone(pathKeys)
+		local fullPath: {any} = table.clone(pathKeys) :: any
 		table.insert(fullPath, key)
 
 		local ok, res = pcall(replica.Set, replica, fullPath, value)
@@ -48,7 +48,7 @@ function Dict.SetInDict(replica: any, pathKeys: {string}, key: string, value: an
 	return false
 end
 
-function Dict.RemoveFromDict(replica: any, pathKeys: {string}, key: string): boolean
+function Dict.RemoveFromDict(replica: any, pathKeys: {string}, key: string | number): boolean
 	local parent, slotKey = getParentAndDictSlot(replica.Data, pathKeys)
 	if parent == nil or slotKey == nil then
 		return false
@@ -59,7 +59,7 @@ function Dict.RemoveFromDict(replica: any, pathKeys: {string}, key: string): boo
 		return false
 	end
 
-	local fullPath = table.clone(pathKeys)
+	local fullPath: {any} = table.clone(pathKeys) :: any
 	table.insert(fullPath, key)
 
 	local ok, res = pcall(replica.Set, replica, fullPath, nil)

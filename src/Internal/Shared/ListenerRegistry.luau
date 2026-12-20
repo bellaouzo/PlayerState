@@ -1,5 +1,7 @@
 --!strict
 
+local Utils = require(script.Parent.Utils)
+
 export type Connection = {
 	Connected: boolean,
 	Disconnect: (self: Connection) -> (),
@@ -11,6 +13,7 @@ export type Options = {
 	getPathKeys: (path: string) -> {string},
 	readValue: (pathKeys: {string}, pathOrKey: string) -> any,
 	onChange: ((action: string, path: {any}) -> ())?,
+	cloneValues: boolean?,
 }
 
 export type Registry = {
@@ -148,8 +151,20 @@ local function FireShifted(
 	end
 end
 
-local function FireRoot(listener: Listener, action: string, path: {any}, param1: any, param2: any): ()
+local function CloneIfTable(value: any): any
+	if type(value) == "table" then
+		return Utils.DeepClone(value)
+	end
+	return value
+end
+
+local function FireRoot(listener: Listener, action: string, path: {any}, param1: any, param2: any, cloneValues: boolean): ()
 	local callback = listener.callback
+
+	if cloneValues then
+		param1 = CloneIfTable(param1)
+		param2 = CloneIfTable(param2)
+	end
 
 	if action == "Set" then
 		Spawn(callback, param1, param2, {action = action, path = table.clone(path)})
@@ -168,7 +183,8 @@ local function FirePath(
 	action: string,
 	path: {any},
 	param1: any,
-	param2: any
+	param2: any,
+	cloneValues: boolean
 ): ()
 	local pathKeys = listener.pathKeys
 	local keyCount = #pathKeys
@@ -205,6 +221,11 @@ local function FirePath(
 
 	local isExactMatch = pathLength == keyCount
 
+	if cloneValues and (isExactMatch or action == "TableInsert" or action == "TableRemove") then
+		param1 = CloneIfTable(param1)
+		param2 = CloneIfTable(param2)
+	end
+
 	if action == "Set" then
 		if isExactMatch then
 			Spawn(callback, param1, param2, table.clone(pathKeys))
@@ -230,6 +251,7 @@ function ListenerRegistry.new(options: Options): Registry
 	local getPathKeys = options.getPathKeys
 	local readValue = options.readValue
 	local onChange = options.onChange
+	local cloneValues = options.cloneValues == true
 
 	local rootBucket: Bucket = NewBucket(nil)
 	local buckets: {[string]: Bucket} = {}
@@ -332,7 +354,7 @@ function ListenerRegistry.new(options: Options): Registry
 		for index = 1, bucket.size do
 			local listener = listeners[index]
 			if listener and listener.connection.Connected then
-				FirePath(listener, readValue, action, path, param1, param2)
+				FirePath(listener, readValue, action, path, param1, param2, cloneValues)
 			end
 		end
 	end
@@ -354,7 +376,7 @@ function ListenerRegistry.new(options: Options): Registry
 			for index = 1, roots.size do
 				local listener = listeners[index]
 				if listener and listener.connection.Connected then
-					FireRoot(listener, action, path, param1, param2)
+					FireRoot(listener, action, path, param1, param2, cloneValues)
 				end
 			end
 		end

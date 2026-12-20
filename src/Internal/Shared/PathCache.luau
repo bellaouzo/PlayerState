@@ -5,7 +5,10 @@ export type PathCacheModule = {
 	ClearCache: () -> (),
 }
 
-local function CreatePathCache(maxCacheSize: number): PathCacheModule
+local DEFAULT_MAX_CACHE_SIZE = 1000
+
+local function CreatePathCache(configuredMaxSize: number?): PathCacheModule
+	local maxCacheSize: number = if type(configuredMaxSize) == "number" and configuredMaxSize == configuredMaxSize then configuredMaxSize else DEFAULT_MAX_CACHE_SIZE
 	local pathCache: {[string]: {string}} = {}
 	local pathCacheSize: number = 0
 

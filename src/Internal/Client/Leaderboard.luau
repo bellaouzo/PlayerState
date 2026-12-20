@@ -4,6 +4,8 @@ export type LeaderboardInfo = {
 	rank: number?,
 	score: number?,
 	statName: string,
+	period: string?,
+	resetsAt: number?,
 }
 
 export type LeaderboardEntry = {
@@ -42,6 +44,30 @@ function Leaderboard.GetLeaderboardInfo(replica: any?, statName: string): Leader
 	return ToLeaderboardInfo(statName, statData)
 end
 
+function Leaderboard.GetTimedLeaderboardInfo(replica: any?, statName: string, period: string): LeaderboardInfo?
+	if not replica then
+		return nil
+	end
+
+	local leaderboardRanks = (replica.Data :: any)._LeaderboardRanks
+	if typeof(leaderboardRanks) ~= "table" then
+		return nil
+	end
+
+	local statData = leaderboardRanks[statName .. "@" .. period]
+	if typeof(statData) ~= "table" then
+		return nil
+	end
+
+	return {
+		rank = statData.rank,
+		score = statData.score,
+		statName = statName,
+		period = period,
+		resetsAt = statData.resetsAt,
+	}
+end
+
 function Leaderboard.GetLeaderboard(replica: any?, statName: string, limit: number?): {LeaderboardEntry}
 	if not replica then
 		return {}
@@ -57,7 +83,7 @@ function Leaderboard.GetLeaderboard(replica: any?, statName: string, limit: numb
 		return {}
 	end
 
-	local maxCount = if typeof(limit) == "number" and limit > 0 then math.floor(limit) else math.huge
+	local maxCount = if typeof(limit) == "number" and limit == limit then math.floor(limit) else math.huge
 	local entries: {LeaderboardEntry} = {}
 	local count = 0
 

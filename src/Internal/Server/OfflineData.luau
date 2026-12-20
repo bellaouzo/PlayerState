@@ -19,6 +19,8 @@ local function StartOfflineSession(profileStore: any, profileKey: string): (bool
 	end)
 end
 
+OfflineData.StartOfflineSession = StartOfflineSession
+
 local function SendSetDataMessage(profileStore: any, profileKey: string, path: string, value: any): boolean
 	local ok, sent = pcall(function()
 		return profileStore:MessageAsync(profileKey, {
@@ -85,13 +87,15 @@ function OfflineData.SetOfflineData(
 	local offlineProfile = profileStore:GetAsync(profileKey)
 
 	if offlineProfile and offlineProfile.Session then
-		local success = profileStore:MessageAsync(profileKey, {
-			Type = "SetData",
-			Path = path,
-			Value = value,
-		})
+		local sendOk, success = pcall(function()
+			return profileStore:MessageAsync(profileKey, {
+				Type = "SetData",
+				Path = path,
+				Value = value,
+			})
+		end)
 
-		if success then
+		if sendOk and success then
 			print(`[PlayerState] Sent data change message to active profile for user {userId}`)
 			return true
 		else

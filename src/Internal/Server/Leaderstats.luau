@@ -1,9 +1,14 @@
 --!strict
 
+local DataUtils = require(script.Parent.DataUtils)
+
 local Leaderstats = {}
 
 local INT32_MAX = 2147483647
 local INT32_MIN = -2147483648
+local DEFAULT_SERVER_ONLY_ROOTS = DataUtils.ResolveServerOnlyRoots(nil)
+
+local warnedServerOnlyPaths: {[string]: boolean} = {}
 
 local function GetAppropriateValueType(value: number): string
 	if value % 1 ~= 0 then
@@ -54,7 +59,9 @@ local function UpdateLeaderstatValue(leaderstats: Instance, displayName: string,
 			numericValue.Value = newValue
 		end
 	elseif valueObject:IsA("StringValue") then
-		(valueObject :: StringValue).Value = tostring(newValue or "")
+		(valueObject :: StringValue).Value = if newValue == nil then "" else tostring(newValue)
+	elseif newValue == nil and (valueObject:IsA("IntValue") or valueObject:IsA("NumberValue")) then
+		(valueObject :: any).Value = 0
 	end
 end
 
@@ -123,7 +130,7 @@ function Leaderstats.CreateLeaderstats(player: Player, profileData: any, getNest
 		else
 			local stringValue = Instance.new("StringValue")
 
-			stringValue.Value = tostring(currentValue or "")
+			stringValue.Value = if currentValue == nil then "" else tostring(currentValue)
 			stringValue.Name = displayName
 			stringValue.Parent = leaderstats
 		end
@@ -146,7 +153,25 @@ function Leaderstats.UpdateLeaderstatsForPath(player: Player, profileData: any, 
 	end
 end
 
-function Leaderstats.SetupLeaderstatsSync(player: Player, replica: any, getProfile: (player: Player) -> any?, validateProfile: (profile: any?) -> boolean, getNestedValue: (data: any, path: string) -> any, order: {string}?): ()
+function Leaderstats.WarnServerOnlyMappings(leaderstatsConfig: any, serverOnlyRoots: {string}?): ()
+	if typeof(leaderstatsConfig) ~= "table" then
+		return
+	end
+
+	local roots = if typeof(serverOnlyRoots) == "table" then serverOnlyRoots else DEFAULT_SERVER_ONLY_ROOTS
+	for displayName, dataPath in leaderstatsConfig do
+		if typeof(dataPath) ~= "string" or warnedServerOnlyPaths[dataPath] then
+			continue
+		end
+
+		if DataUtils.IsPathInServerOnlyRoots(dataPath, roots) then
+			warnedServerOnlyPaths[dataPath] = true
+			warn(`[PlayerState] leaderstats "{tostring(displayName)}" points at "{dataPath}", which is under a server-only root. Server-only writes never reach the replica, so this leaderstat won't update after join. Point it at a replicated path instead.`)
+		end
+	end
+end
+
+function Leaderstats.SetupLeaderstatsSync(player: Player, replica: any, getProfile: (player: Player) -> any?, validateProfile: (profile: any?) -> boolean, getNestedValue: (data: any, path: string) -> any, order: {string}?, serverOnlyRoots: {string}?): ()
 	local profile = getProfile(player)
 	if not profile or not validateProfile(profile) then
 		return
@@ -154,6 +179,8 @@ function Leaderstats.SetupLeaderstatsSync(player: Player, replica: any, getProfi
 
 	local leaderstatsConfig = (replica.Data :: any).leaderstats
 	if not leaderstatsConfig then return end
+
+	Leaderstats.WarnServerOnlyMappings(leaderstatsConfig, serverOnlyRoots)
 
 	Leaderstats.CreateLeaderstats(player, profile.Data, getNestedValue, order)
 

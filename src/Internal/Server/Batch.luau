@@ -3,6 +3,7 @@
 export type BatchOperation = {
 	path: string,
 	value: any,
+	keys: {any}?,
 }
 
 export type BatchModule = {
@@ -10,7 +11,9 @@ export type BatchModule = {
 	ProcessBatchOperations: (player: Player) -> (),
 	FlushBatch: (player: Player) -> (),
 	ClearPlayerBatch: (player: Player) -> (),
+	DropPlayerBatch: (player: Player) -> (),
 	HasPendingBatch: (player: Player) -> boolean,
+	RunUnbounded: (callback: (...any) -> ...any, ...any) -> (boolean, ...any),
 }
 
 local function CreateBatchModule(
@@ -23,6 +26,7 @@ local function CreateBatchModule(
 ): BatchModule
 	local batchOperations: {[Player]: {BatchOperation}} = {}
 	local batchScheduled: {[Player]: thread?} = {}
+	local sizeFlushSuspended = 0
 
 	local function ProcessBatchOperations(player: Player): ()
 		local playerBatch = batchOperations[player]
@@ -50,9 +54,17 @@ local function CreateBatchModule(
 		local resolvedOps: {[number]: boolean} = {}
 
 		for i = 1, operationCount do
-			local pathString = playerBatch[i].path
-			local pathKeys = getPathKeys(pathString)
-			if resolvePathKeys ~= nil and #pathKeys >= 2 then
+			local operation = playerBatch[i]
+			local pathString = operation.path
+			local resolvedKeys = operation.keys
+			local pathKeys: {string}
+			if resolvedKeys ~= nil then
+				pathKeys = resolvedKeys :: any
+				resolvedOps[i] = true
+			else
+				pathKeys = getPathKeys(pathString)
+			end
+			if resolvedKeys == nil and resolvePathKeys ~= nil and #pathKeys >= 2 then
 				local resolved = resolvePathKeys(replica.Data, pathKeys)
 				if resolved ~= pathKeys then
 					pathKeys = resolved :: any
@@ -218,7 +230,7 @@ local function CreateBatchModule(
 
 		playerBatch[#playerBatch + 1] = operation
 
-		if #playerBatch >= config.BatchSize then
+		if sizeFlushSuspended == 0 and #playerBatch >= config.BatchSize then
 			local scheduledThread = batchScheduled[player]
 			if scheduledThread then
 				task.cancel(scheduledThread)
@@ -257,12 +269,30 @@ local function CreateBatchModule(
 		end
 	end
 
+	local function DropPlayerBatch(player: Player): ()
+		batchOperations[player] = nil
+		local scheduledThread = batchScheduled[player]
+		if scheduledThread then
+			task.cancel(scheduledThread)
+			batchScheduled[player] = nil
+		end
+	end
+
+	local function RunUnbounded(callback: (...any) -> ...any, ...: any): (boolean, ...any)
+		sizeFlushSuspended += 1
+		local results = table.pack(pcall(callback, ...))
+		sizeFlushSuspended -= 1
+		return table.unpack(results, 1, results.n)
+	end
+
 	return {
 		ScheduleBatchOperation = ScheduleBatchOperation,
 		ProcessBatchOperations = ProcessBatchOperations,
 		FlushBatch = FlushBatch,
 		ClearPlayerBatch = ClearPlayerBatch,
+		DropPlayerBatch = DropPlayerBatch,
 		HasPendingBatch = HasPendingBatch,
+		RunUnbounded = RunUnbounded,
 	}
 end
 

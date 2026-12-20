@@ -145,6 +145,7 @@ local function NormalizeLegacyConfig(legacyConfig: any): any
 	normalized.MigrationMarkerPath = "_Migration.LegacyDataStoreV1"
 	normalized.WriteMarkerOnNoLegacyData = true
 	normalized.FetchLegacyData = nil
+	normalized.KickOnFailure = advanced.kickOnFailure == true
 
 	local payloadMode = if typeof(advancedPayload.mode) == "string" then string.lower(advancedPayload.mode) else nil
 	if payloadMode == "profilestore" then
@@ -177,6 +178,28 @@ function LegacyMigration.ResolveMarkerPath(legacyConfig: any): string
 	end
 
 	return markerPath
+end
+
+function LegacyMigration.ShouldKickOnFailure(legacyConfig: any, reason: string, dataStoresReachable: boolean): boolean
+	if reason == "fetch_failed" then
+		return true
+	end
+
+	local normalizedConfig = NormalizeLegacyConfig(legacyConfig)
+	if typeof(normalizedConfig) ~= "table" or normalizedConfig.KickOnFailure ~= true then
+		return false
+	end
+
+	if reason == "manual_transform_failed" or reason == "manual_transform_invalid_result" then
+		return true
+	end
+
+	if reason == "store_unavailable" then
+		local storeName = normalizedConfig.DataStoreName
+		return dataStoresReachable and typeof(storeName) == "string" and storeName ~= ""
+	end
+
+	return false
 end
 
 local function ResolveCandidateKeys(userId: number, candidates: {string}?): {string}

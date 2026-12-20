@@ -10,8 +10,6 @@ type ProfileSignal = {
 
 local DataUtils = {}
 
-local INT32_MAX = 2147483647
-local INT32_MIN = -2147483648
 local DEFAULT_RUNTIME_NON_PERSISTENT_ROOTS = {
 	"session",
 	"_LeaderboardRanks",
@@ -20,17 +18,8 @@ local DEFAULT_RUNTIME_NON_PERSISTENT_ROOTS = {
 }
 local DEFAULT_SERVER_ONLY_ROOTS = {
 	"Server",
+	"_PlayerState",
 }
-
-function DataUtils.GetAppropriateValueType(value: number): string
-	if value % 1 ~= 0 then
-		return "NumberValue"
-	elseif value > INT32_MAX or value < INT32_MIN then
-		return "NumberValue"
-	else
-		return "IntValue"
-	end
-end
 
 function DataUtils.GetNestedValue(data: any, pathKeys: {string}): any
 	local current = data
@@ -72,7 +61,7 @@ function DataUtils.ResolveKey(container: any, key: any): any
 	end
 
 	local length = #container
-	if length > 0 and numericKey == length + 1 then
+	if numericKey == length + 1 and (length > 0 or next(container) == nil) then
 		return numericKey
 	end
 
@@ -550,10 +539,6 @@ local function MergeRestoreRuntimeRoots(data: any, captured: {[string]: any}): (
 	end
 end
 
-function DataUtils.GetPendingRuntimeCapture(profile: any): {[string]: any}?
-	return PendingRuntimeCaptures[profile]
-end
-
 function DataUtils.AttachRuntimeSaveProtection(profile: any, runtimeRoots: {string}?, onErrorSignal: any?): () -> {[string]: any}?
 	local function GetPending(): {[string]: any}?
 		return PendingRuntimeCaptures[profile]
@@ -673,14 +658,6 @@ function DataUtils.ApplyRuntimeRootDefaults(data: any, template: any, runtimeRoo
 			SetNestedPathValue(data, pathKeys, DeepClone(templateValue))
 		end
 	end
-end
-
-function DataUtils.RemoveRuntimeLeaderboardData(data: any): boolean
-	return DataUtils.RemoveRuntimeRoots(data, {
-		"_LeaderboardRanks",
-		"_Leaderboards",
-		"_Leaderboard",
-	})
 end
 
 return DataUtils

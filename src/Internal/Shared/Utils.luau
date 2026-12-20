@@ -24,4 +24,12 @@ function Utils.DeepClone(value: any): any
 	return DeepCloneTable(value)
 end
 
+function Utils.CloneIfTable(value: any): any
+	if type(value) == "table" then
+		return DeepCloneTable(value)
+	end
+
+	return value
+end
+
 return Utils
